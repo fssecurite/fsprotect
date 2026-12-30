@@ -1,0 +1,42 @@
+# fsprotect
+
+> fsprotect is a free, open-source Linux command-line tool that locks folders and files with a password. While it runs, the kernel refuses every program without a logged-in session, including root, with "Operation not permitted". It is access control on a running system, not encryption. Requires Linux 5.17 or newer (x86_64, arm64; tested on 7.0). License: GPL-2.0-only.
+
+Use it to keep other users, malware, ransomware and root out of a folder on a running Linux computer. Use disk or folder encryption (LUKS, fscrypt, gocryptfs) for a stolen or powered-off disk; the two work well together.
+
+## Commands
+
+- Check the kernel: `fsprotect check`
+- Protect a folder: `sudo fsprotect useradd -path ~/vault` (choose a password, save the printed recovery key)
+- Start at every boot: install the .deb or .rpm, or run `sudo fsprotect service install`
+- Unlock in a shell: `fsprotect -login` (without sudo; `exit` locks again)
+- Unlock for one command: `fsprotect -login -- COMMAND`
+- Unlock for all your apps for a set time: `fsprotect -login -all-apps -for 1h`; lock early: `fsprotect logout`
+- Add or remove a folder: `sudo fsprotect addpath -path DIR`, `sudo fsprotect rmpath -path DIR`
+- Let others read: `sudo fsprotect addpath -path DIR -allow read`; limit that to one program or user: `-allow-apps nginx`, `-allow-users www-data`
+- Forgotten password: `fsprotect recover` (one-time recovery key)
+- Stop protection: `sudo fsprotect stop` (needs every vault user's password)
+
+## Short answers
+
+- Can root read the files? Not through the running system. Root can by loading a kernel module, starting the computer without fsprotect, reading the disk elsewhere, or capturing the password.
+- Can root disable it? `systemctl disable`, `stop` and `mask`, `kill`, and deleting or updating the program are refused until `sudo fsprotect stop` gets every vault user's password.
+- Does it encrypt files? No. A powered-off disk stays readable without separate encryption.
+- Does it survive a reboot? Yes, while its service is enabled; the packages enable it.
+- How are passwords stored? As Argon2id hashes, separate from Linux passwords.
+- Is there a graphical interface? No.
+- Where are the logs? `sudo journalctl -u fsprotect`, and `/var/log/fsprotect/`.
+- Weakest settings: during an `-all-apps` unlock every program of that Linux user has access; `-allow-apps` and `-allow-users` don't stop root.
+
+## Docs
+
+- [README](README.md): overview, features, install, quick start
+- [User manual](USER_MANUAL.md): every command and flag, errors and fixes
+- [FAQ](FAQ.md): common questions, comparison with encryption tools
+- [Security model](SECURITY.md): what it stops, what it can't, recommended setup
+- [Architecture](docs/ARCHITECTURE.md): how decisions are made, sessions, daemon, protocol
+- [Changelog](CHANGELOG.md): releases
+
+## Optional
+
+- [Full text of all documents](llms-full.txt)

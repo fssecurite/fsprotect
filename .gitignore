@@ -1,0 +1,14 @@
+# Build outputs (rebuild with: CGO_ENABLED=0 go build -mod=vendor -o fsprotect .)
+/fsprotect
+/protector
+/dist/
+
+# Local test data and logs
+/secretvault/
+/runlogs.txt
+
+# Keep in git: protector.bpf.c (kernel-side source), the generated
+# protector*_bpfe[lb].{go,o} (embedded in the binary), and vendor/ (the
+# build uses -mod=vendor).
+*.c
+*.o

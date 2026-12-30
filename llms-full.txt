@@ -1,0 +1,1634 @@
+# fsprotect: complete documentation
+
+> fsprotect is a free, open-source Linux command-line tool that locks folders and files with a password. While it runs, the kernel refuses every program without a logged-in session, including root, with "Operation not permitted". It is access control on a running system, not encryption. Requires Linux 5.17 or newer (x86_64, arm64; tested on 7.0). License: GPL-2.0-only.
+
+
+---
+
+<!-- source: README.md -->
+
+# fsprotect: password-protect folders and files on Linux, even against root
+
+**fsprotect is a free command-line tool that locks folders and files on Linux
+with a password.** While it runs, the Linux kernel refuses every program that
+hasn't logged in, including programs running as **root**: no opening,
+reading, changing, deleting, renaming or copying out. You unlock with your own
+fsprotect password, for one shell, one command, or all your apps for a set
+time.
+
+```console
+$ sudo cat ~/vault/notes.txt
+cat: /home/alice/vault/notes.txt: Operation not permitted
+$ sudo kill -9 $(pidof fsprotect)
+kill: (2210): Operation not permitted
+
+$ fsprotect -login
+Password for alice:
+Authenticated as alice (uid 1000, pid 61144). Your protected folders and files are unlocked in this shell; 'exit' locks them again.
+$ cat ~/vault/notes.txt
+my notes
+$ exit
+```
+
+| Quick facts | |
+|---|---|
+| **What it does** | Locks folders and single files behind a password, enforced by the kernel |
+| **Protects against** | Other users, malware and ransomware under your account, and root, on a running system |
+| **Doesn't protect against** | Reading the disk while Linux isn't running fsprotect (use encryption for that) |
+| **Runs on** | Linux 5.17 or newer, x86_64 or arm64; tested on 7.0 |
+| **Interface** | Command line, plus a background service (systemd) |
+| **Install** | `.deb` or `.rpm` package, or one static binary |
+| **Written in** | Go and C |
+| **License** | GPL-2.0-only |
+
+**Documentation:** [User manual](USER_MANUAL.md) (every command) ·
+[FAQ](FAQ.md) · [Security model](SECURITY.md) (what it can and can't stop) ·
+[Architecture](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
+
+## Contents
+
+- [What fsprotect is (and is not)](#what-fsprotect-is-and-is-not)
+- [Features](#features)
+- [How it works](#how-it-works)
+- [Requirements](#requirements)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Commands](#commands)
+- [Security model in short](#security-model-in-short)
+- [Troubleshooting](#troubleshooting)
+- [Project layout](#project-layout)
+- [License](#license)
+
+## What fsprotect is (and is not)
+
+fsprotect is **access control**, not encryption. Files stay on disk as they
+are; the kernel refuses to hand them out. That has two consequences:
+
+- **While the machine runs**, a protected folder is closed to other users,
+  to malware running under your own account, and to root, until you unlock
+  it with your fsprotect password (separate from your Linux password).
+- **When the machine is off**, anyone with the disk can read it on another
+  computer. For data at rest, combine fsprotect with full-disk encryption
+  (LUKS) or folder encryption (fscrypt, gocryptfs).
+
+| You want to... | Use |
+|---|---|
+| Keep root, other users and same-user malware out of a folder on a running machine | **fsprotect** |
+| Stop ransomware under your account from changing or deleting a folder | **fsprotect**, while the folder is locked (and keep backups) |
+| Let only one program, such as a web server, read a config folder | **fsprotect** with `-allow read -allow-apps` |
+| Keep a stolen or powered-off disk unreadable | LUKS, fscrypt, gocryptfs (with fsprotect on top, if you like) |
+| Keep other non-root users out | `chmod 700` is enough |
+| Confine one program to some files | AppArmor, SELinux, Landlock |
+
+## Features
+
+- **Kernel-enforced locking of folders and single files.** Everything inside
+  a protected folder is covered, including new files, hard links made before
+  or after protection started, files moved in, and mounts inside it.
+- **Root can't get in, or turn it off.** Outside a session, root gets
+  `Operation not permitted` too. It can't kill, trace or inspect the daemon,
+  detach its kernel hooks, rewrite its maps, unmount the filesystem that holds
+  them, read the disk underneath a protected folder, or edit the user database.
+  Stopping protection takes **every** vault user's password.
+- **Separate vault passwords.** Passwords and recovery keys are stored only as
+  salted Argon2id hashes (64 MiB of memory per guess, which makes guessing
+  with graphics cards expensive). Passwords are wiped from the daemon's
+  memory after each request. Resetting your Linux password (`sudo passwd`)
+  does not open the vault.
+- **One-time recovery key** (160 bits) for a forgotten password. Each key works
+  once.
+- **Two ways to unlock:**
+  - **A session** (default): `fsprotect -login` unlocks only that shell or
+    command and what it starts. Other terminals and apps stay locked. Exiting
+    locks again.
+  - **All apps of your Linux user** (opt-in): `fsprotect -login -all-apps -for 1h`
+    unlocks for desktop apps too (file managers, editors, IDEs), and locks
+    again by itself when the time is up.
+- **Linux user binding.** A vault user can be tied to a Linux UID, so no other
+  UID, root included, can log in as that vault user.
+- **Fine-grained sharing with `-allow`, `-allow-apps` and `-allow-users`.**
+  Let everyone outside the session `read`, `write`, `create` or `delete` on a
+  path (normal Linux permissions still apply), and optionally restrict that
+  access to specific executable binaries (`-allow-apps nginx,nano`, checked by
+  real binary inode) and/or specific Linux users (`-allow-users www-data`).
+  `chmod` and `chown` always stay with the owner's session.
+- **Hardened sessions.** Session processes can't be traced, inspected,
+  signalled to dump core, or have their limits changed from outside the
+  session. Sessions start with core dumps off and without `LD_PRELOAD`.
+- **Can't be disabled without the password.** While it runs, root can't
+  disable, mask, edit or delete the boot service (`systemctl disable` is
+  refused) until `fsprotect stop` gets every vault user's password.
+- **Survives reboots.** A systemd unit (`Type=notify`) starts protection
+  before user logins. Killing the daemon does not unlock anything: the hooks
+  stay pinned in the kernel.
+- **Audit log** of every refused access (`[BLOCKED]`), allowed access
+  (`[ALLOWED]`), tampering attempt (`[TAMPER]`), login (`[AUTH]`) and change
+  (`[ADMIN]`) under `/var/log/fsprotect/` (`fsprotect.log` combined, plus
+  `allowed.log`, `blocked.log`, `tamper.log`, and `actions.log`), all mode
+  `0600` and rotated weekly, with repeats folded.
+- **One binary for many kernels.** It adapts to the running kernel when it
+  starts, with no rebuild per kernel.
+- **Packages:** `.deb` and `.rpm` (installed to `/usr/bin`, with a systemd
+  unit and log rotation).
+
+## How it works
+
+```
+ sudo fsprotect useradd ...          sudo fsprotect run (daemon, root)
+ ┌────────────────────────┐          ┌──────────────────────────────────────┐
+ │ /etc/fsprotect/        │ ───────► │ 1. check the kernel, locate hook args│
+ │   fsprotect.db (JSON,  │          │ 2. load the kernel guard             │
+ │   Argon2id hashes)     │          │ 3. resolve every protected path to   │
+ └────────────────────────┘          │    inodes; fill the kernel maps      │
+                                     │ 4. attach + pin 23 kernel hooks      │
+ fsprotect -login                    │ 5. serve logins on /run/fsprotect.sock│
+ ┌────────────────────────┐ password └──────────────────────────────────────┘
+ │ client ────────────────┼────────►  checks the hash, then marks the
+ │ (then execs your shell)│           caller's PID as a session in the kernel
+ └────────────────────────┘
+
+ Kernel, on every open/unlink/rename/link/setattr/mount/... :
+   walk from the file up through its parent folders; if any of them is a
+   protected inode, allow only the owner's session (or what -allow permits).
+```
+
+The kernel guard is written in C and the daemon and CLI in Go. A session is a
+process ID in a kernel table; children inherit it at `fork`, and it
+disappears when the process exits. Details are in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Requirements
+
+| Requirement | How to check |
+|---|---|
+| Linux **5.17 or newer**, x86_64 or arm64 (5.8–5.16 is experimental and currently not expected to work) | `uname -r` |
+| Kernel type information | `fsprotect check` |
+| Kernel hook support built in and **active** | `fsprotect check` |
+| Kernel lockdown not in `confidentiality` mode | `cat /sys/kernel/security/lockdown` |
+| systemd (for auto-start; optional) | `systemctl --version` |
+| Go 1.27+ (only to build from source) | `go version` |
+
+`fsprotect check` tests all kernel requirements at once and needs no root:
+
+```console
+$ fsprotect check
+Kernel 7.0.0-48-generic (x86_64)
+  ok    kernel type information: available
+  ok    kernel hook support built in: yes
+  ok    kernel hook support active: yes
+  ok    kernel event ring buffer: Linux 5.8 or newer
+  ok    folder walk: full-depth loop (Linux 5.17+, 256 levels)
+  ok    kernel lockdown: none
+  ok    hooks: all 23 found, arguments located
+fsprotect can run on this kernel.
+```
+
+If kernel hook support isn't active, `fsprotect check` prints the exact
+kernel command-line setting to add. Put it in `GRUB_CMDLINE_LINUX` in
+`/etc/default/grub`, run `sudo update-grub` (or `grub2-mkconfig`), and
+reboot.
+
+## Install
+
+**From a package** (`.deb` for Debian and Ubuntu; `.rpm` for Fedora, RHEL and
+openSUSE):
+
+```bash
+packaging/build-packages.sh                        # builds dist/*.deb and dist/*.rpm
+sudo apt install ./dist/fsprotect_1.0.1-1_amd64.deb
+# or: sudo dnf install ./dist/fsprotect-1.0.1-1.x86_64.rpm
+```
+
+The package installs `/usr/bin/fsprotect`,
+`/usr/lib/systemd/system/fsprotect.service` and
+`/etc/logrotate.d/fsprotect`, then enables and starts the service. To update
+or remove it later, run `sudo fsprotect stop` first.
+
+**From source:**
+
+```bash
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o fsprotect .   # static, stripped
+sudo install fsprotect /usr/local/bin/
+sudo fsprotect service install                # optional: start at every boot
+```
+
+For arm64: `CGO_ENABLED=0 GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o fsprotect-arm64 .`
+
+Install the binary **outside** every folder you will protect, or nobody can run
+`fsprotect -login` while protection is on.
+
+## Quick start
+
+```bash
+fsprotect check                                    # 1. can this kernel run it?
+mkdir -p ~/vault                                   # 2. the folder to protect
+sudo fsprotect useradd -path ~/vault               # 3. choose a vault password;
+                                                   #    save the recovery key it prints
+sudo fsprotect run                                 # 4. start protection (or: sudo fsprotect service install)
+
+sudo ls ~/vault                                    # 5. refused, even for root
+fsprotect -login                                   # 6. unlocked shell (no sudo); 'exit' locks
+fsprotect -login -all-apps -for 1h                 #    or: all your apps, for one hour
+fsprotect logout                                   #    lock all-apps early
+sudo fsprotect stop                                # 7. end protection (every user's password)
+```
+
+`useradd` without `-user` names the vault user after your Linux login user
+(the one behind `sudo`) and binds it to that UID.
+
+## Commands
+
+| Command | Who runs it | What it does |
+|---|---|---|
+| [`check`](USER_MANUAL.md#1-check-your-system) | anyone | Check that this kernel can run fsprotect (`-v`: hook details) |
+| [`useradd`](USER_MANUAL.md#2-create-a-vault-user-useradd) | root | Create a vault user with password, recovery key and paths (or add paths to an existing one) |
+| [`run`](USER_MANUAL.md#run-in-a-terminal-run) | root | Start the protection daemon |
+| [`service install`/`status`/`uninstall`](USER_MANUAL.md#start-at-every-boot-service-install) | root / anyone | Manage the systemd unit |
+| [`login`](USER_MANUAL.md#4-unlock-login-and-lock-logout) (`-login`) | the user | Unlock: a shell, one command, or all apps (`-all-apps [-for 1h]`) |
+| [`logout`](USER_MANUAL.md#lock-all-apps-unlocks-logout) (`-logout`) | the user | Lock all-apps unlocks of your Linux user |
+| [`addpath`, `addfile`](USER_MANUAL.md#add-folders-or-files-addpath-addfile) | root + user's password | Add paths, or change their `-allow` / `-allow-apps` / `-allow-users` |
+| [`rmpath`](USER_MANUAL.md#remove-paths-rmpath) | root + user's password | Remove paths (even ones already deleted) |
+| [`updatepath`](USER_MANUAL.md#replace-paths-updatepath) | root + user's password | Replace one path, or the whole list |
+| [`users`](USER_MANUAL.md#list-users-users) | root | List vault users, UIDs and paths |
+| [`passwd`](USER_MANUAL.md#change-a-password-passwd) | the user | Change the vault password (`-rotate-key`: new recovery key) |
+| [`recover`](USER_MANUAL.md#reset-a-forgotten-password-recover) | the user | Reset a forgotten password with the recovery key |
+| [`userdel`](USER_MANUAL.md#delete-a-user-userdel) | root + user's password | Delete a vault user and unprotect its paths |
+| [`reload`](USER_MANUAL.md#rescan-reload) | root | Rescan protected paths for new hard links and mounts |
+| [`stop`](USER_MANUAL.md#stop-protection-stop) | root + every user's password | Remove all protection and stop the daemon |
+
+Run `fsprotect <command> -h` for a command's flags. The
+[full flag reference](USER_MANUAL.md#10-flag-reference) is in the manual.
+
+## Security model in short
+
+fsprotect stops, for every process without a session for the path (other
+users, your own account's malware, **root**):
+
+- reading, writing, creating, deleting, renaming, linking, `chmod`/`chown`,
+  mounting on, or connecting to unix sockets in protected paths;
+- getting at them through hard links, file handles (`open_by_handle_at`),
+  overlayfs, or the raw disk device;
+- stopping, tracing or reconfiguring the daemon, its hooks, maps and pins;
+- reading a session's memory (ptrace, `/proc`, core dumps).
+
+It can **not** stop a root user who loads a kernel module (enable Secure Boot
+and `lockdown=integrity`), starts the computer without fsprotect or reads the
+disk elsewhere (use disk encryption), or captures your password as you type it. While an
+`-all-apps` unlock is on, every process of your Linux user can read the vault,
+and root can switch to that user. The full list is in
+[SECURITY.md](SECURITY.md).
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| Nothing is blocked | Run `fsprotect check`; every line must say `ok` (see [Requirements](#requirements)). |
+| `login refused: user "..." belongs to linux uid 1000 (caller uid is 0)` | Don't use `sudo` with `login`. |
+| A desktop app can't open files inside the vault (Dolphin → Kate, VS Code) | The app runs outside your shell's session. Use `fsprotect -login -- kate FILE`, or `fsprotect -login -all-apps -for 1h`. |
+| `login refused: it is being traced ...` | Don't run `fsprotect login` under `strace`/`gdb` from outside a session. |
+| `... is already protected for another vault ...` | One inode belongs to one vault user only. |
+| `systemctl disable fsprotect` says `Access denied` | By design. Run `sudo fsprotect stop` first. |
+| `systemctl stop fsprotect` is refused | By design. Use `sudo fsprotect stop`. |
+| `cannot reach the fsprotect daemon` | Start it: `sudo fsprotect run` or `sudo systemctl start fsprotect`. |
+
+More in the [manual](USER_MANUAL.md#11-errors-and-fixes) and the [FAQ](FAQ.md).
+
+## Project layout
+
+| Path | Contents |
+|---|---|
+| `protector.*.c` | Kernel guard: 23 hooks, its tables, the path walk |
+| `daemon.go` | `run`: loading, attaching and pinning, socket server, sessions, logging |
+| `rules.go` | Turning protected paths into kernel map entries, safely and in order |
+| `kernel.go` | `check`: kernel requirements, adapting to the running kernel |
+| `guard.go` | Mounts, inode keys, raw block devices, hard-link scan |
+| `db.go` | User database, password and recovery-key hashing, path rules |
+| `client.go`, `main.go` | `login`/`logout` client and every other command |
+| `protector_*.go`/`.o`, `protectorlegacy_*` | Generated kernel guard objects (full and bounded-loop builds); don't edit |
+| `fsprotect.service` | systemd unit |
+| `packaging/` | deb and rpm builder, rpm spec, logrotate rule |
+| `*_test.go` | Unit, protocol and security regression tests (`go test -race ./...`) |
+| `docs/`, `*.md`, `llms.txt` | Documentation |
+
+Rebuild the kernel guard objects after editing its C source (needs clang):
+`GOFLAGS=-mod=mod go generate`.
+
+## License
+
+GPL-2.0-only.
+
+
+---
+
+<!-- source: USER_MANUAL.md -->
+
+# fsprotect user manual
+
+[← README](README.md) · [FAQ](FAQ.md) · [Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md)
+
+How to lock folders and files on Linux with a password using **fsprotect**:
+installation, unlocking, sharing, passwords, logs, and fixes for common errors.
+Examples use a Linux user `alice` and a folder `~/vault`; replace them with
+your own.
+
+## Contents
+
+1. [Check your system](#1-check-your-system)
+2. [Create a vault user (`useradd`)](#2-create-a-vault-user-useradd)
+3. [Start protection](#3-start-protection)
+4. [Unlock (`login`) and lock (`logout`)](#4-unlock-login-and-lock-logout)
+5. [Manage protected folders and files](#5-manage-protected-folders-and-files)
+6. [Passwords and recovery keys](#6-passwords-and-recovery-keys)
+7. [Manage vault users](#7-manage-vault-users)
+8. [Rescan, logs and stopping](#8-rescan-logs-and-stopping)
+9. [Scripting with `-password-stdin`](#9-scripting-with--password-stdin)
+10. [Flag reference](#10-flag-reference)
+11. [Errors and fixes](#11-errors-and-fixes)
+
+---
+
+## 1. Check your system
+
+```bash
+fsprotect check        # no root needed
+fsprotect check -v     # also lists each kernel hook's arguments
+```
+
+Every line must say `ok`. fsprotect needs Linux 5.17 or newer with kernel type
+information and kernel hook support switched on. If `kernel hook support
+active` fails, the message shows the exact setting to add to
+`GRUB_CMDLINE_LINUX` in `/etc/default/grub`. Then run
+`sudo update-grub` (Debian/Ubuntu) or
+`sudo grub2-mkconfig -o /boot/grub2/grub.cfg` (Fedora/RHEL), and reboot.
+
+Paths can be up to 256 folders deep. A deeper path on a filesystem that holds a
+protected folder is refused, rather than left unchecked. (A separate build for
+Linux 5.8–5.16 exists, but is experimental and currently not expected to work.)
+
+Install the `fsprotect` binary **outside** any folder you will protect
+(`/usr/bin` from a package, or `/usr/local/bin`). Otherwise `fsprotect -login`
+itself is locked away.
+
+---
+
+## 2. Create a vault user (`useradd`)
+
+A **vault user** has a password, a recovery key and a list of protected
+folders and files. Create the folders first: protection is tied to the
+folder itself (its inode), not to its name.
+
+```bash
+mkdir -p ~/vault
+sudo fsprotect useradd -path ~/vault
+```
+
+What happens:
+
+- Without `-user`, the vault user is named after your Linux login user (the
+  user behind `sudo`) and **bound to its UID**. Only processes of that UID can
+  then log in as this vault user; root can't.
+- You choose a **vault password** (at least 8 characters, asked twice). Make
+  it different from your Linux password, so `sudo passwd alice` doesn't open
+  the vault.
+- A **recovery key** is printed **once**, like
+  `ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ23-4567`. Store it outside the vault.
+- If the daemon runs, protection starts at once. Otherwise it starts with
+  `fsprotect run`.
+
+More forms:
+
+```bash
+# folders and single files together
+sudo fsprotect useradd -path ~/vault -path ~/projects/secret -file ~/notes/keys.txt
+
+# a vault user with another name, not bound to a UID
+sudo fsprotect useradd -user team-docs -path /srv/team-docs
+
+# let everyone else read (Linux permissions still decide who exactly)
+sudo fsprotect useradd -path ~/public-but-fixed -allow read
+```
+
+Running `useradd` again for an existing vault user asks for that user's
+password and adds the new paths (it never creates a duplicate).
+
+Paths are refused when they are system folders (`/`, `/etc`, `/usr`, ...),
+belong to fsprotect itself, or overlap a path another vault user protects.
+That includes another vault's file reached through a hard link.
+
+Up to 60 vault users are supported.
+
+---
+
+## 3. Start protection
+
+### Start at every boot (`service install`)
+
+If you installed a **package**, the service is already installed and running:
+
+```bash
+systemctl status fsprotect
+```
+
+For a binary you built yourself:
+
+```bash
+sudo fsprotect service install          # installs /usr/local/bin/fsprotect and the unit, enables, starts
+fsprotect service status
+sudo fsprotect service uninstall        # after 'sudo fsprotect stop'
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-bin PATH` | `/usr/local/bin/fsprotect` | Where to install the binary |
+| `-unit PATH` | `/etc/systemd/system/fsprotect.service` | Where to write the unit |
+| `-socket PATH` | `/run/fsprotect.sock` | Daemon socket |
+| `-no-start` | off | Enable for boot without starting now |
+
+`service install` first runs the same checks as `fsprotect check`, and
+installs nothing on a kernel that can't run fsprotect. On a system with the
+package installed it refuses: update through the package manager instead.
+
+The unit starts before user logins (`Before=systemd-user-sessions.service
+display-manager.service getty.target`), so protection is on before anyone can
+log in. `systemctl stop` and `restart` are refused by design. Use
+`sudo fsprotect stop`.
+
+**The service can't be switched off without the password.** While the daemon
+runs and the service is enabled, `systemctl disable`, `mask` and `edit`, and
+deleting or replacing the unit or the program, are refused for everyone, root
+included. To disable it:
+
+```bash
+sudo fsprotect stop                 # every vault user's password
+sudo systemctl disable fsprotect
+```
+
+After a plain `systemctl enable fsprotect`, run `sudo fsprotect reload` so the
+running daemon starts guarding the service. The daemon's log warns at start if
+the service isn't enabled, because then nothing is protected after a reboot.
+
+**Packages and upgrades:**
+- The `.deb` and `.rpm` install `/usr/bin/fsprotect`,
+  `/usr/lib/systemd/system/fsprotect.service` and `/etc/logrotate.d/fsprotect`
+  (weekly, 8 weeks kept).
+- Upgrading or removing the package is refused while protection is active.
+  Run `sudo fsprotect stop` first; an upgrade starts the service again.
+
+### Run in a terminal (`run`)
+
+```bash
+sudo fsprotect run
+sudo fsprotect run -log /var/log/fsprotect/fsprotect.log -log-repeats 1m
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-db FILE` | `/etc/fsprotect/fsprotect.db` | User database. Its whole folder is locked while the daemon runs, so give it a folder of its own. |
+| `-socket PATH` | `/run/fsprotect.sock` | Socket for logins and commands |
+| `-log FILE` | `/var/log/fsprotect/fsprotect.log` | Combined audit log (mode 0600); category logs are written beside it |
+| `-log-all` | `true` | Also log allowed attempts on protected paths to `allowed.log` and `fsprotect.log` |
+| `-log-repeats D` | `1m` | Fold identical log lines within this window; `0` logs every event |
+| `-allow-raw-disk` | off | Let root read the disks under protected folders. This weakens protection. |
+
+Signals don't stop the daemon. `kill`, `pkill` and `systemctl stop` are
+refused, Ctrl-C is ignored, and `SIGHUP` triggers a rescan.
+
+Test it:
+
+```console
+$ sudo cat ~/vault/notes.txt
+cat: /home/alice/vault/notes.txt: Operation not permitted
+```
+
+---
+
+## 4. Unlock (`login`) and lock (`logout`)
+
+`login`, `-login` and `--login` are the same command. Run it as yourself,
+**not** with `sudo`.
+
+### A shell (default)
+
+```bash
+fsprotect -login
+```
+
+Starts your `$SHELL` with your protected paths unlocked. Only that shell and
+what it starts get access; other terminals and running apps stay locked.
+`exit` locks again. To turn the current terminal into the session instead of
+opening a nested shell, run `exec fsprotect -login`.
+
+### One command
+
+```bash
+fsprotect -login -- ls -la ~/vault
+fsprotect -login -- cp report.pdf ~/vault/
+fsprotect -login -- kate ~/vault/notes.txt
+```
+
+### All apps of your Linux user (`-all-apps`), for a set time (`-for`)
+
+Desktop apps often open files from processes outside your shell. For example,
+Dolphin starts Kate through D-Bus, and VS Code may already be running. For
+those, unlock for every process of your Linux UID:
+
+```bash
+fsprotect -login -all-apps -for 1h     # locks again by itself after one hour
+fsprotect -login -all-apps             # until you run: fsprotect logout
+```
+
+- **`-for`:** takes durations like `30m`, `1h` or `8h`, up to `744h` (31 days).
+  At the deadline the kernel itself stops honouring the unlock, even if the
+  daemon were gone. The clock keeps running during suspend.
+- **Mixed unlocks:** if you also have an unlock without `-for` on the same
+  Linux UID, the daemon still ends the timed one on time, within about a second.
+- **Logging in again** with `-all-apps` sets a new limit (or none) for that vault
+  user.
+- **`-for` needs `-all-apps`.** A shell session already ends when you exit it.
+- **Under `sudo`, `-all-apps` is refused,** because it would unlock for every
+  root process.
+
+> **Trade-off:** while an all-apps unlock is active, every process running as
+> your Linux UID can use your protected paths, including malware under your
+> account, and root after switching to your user (`sudo -u alice`). Prefer a
+> short `-for`.
+
+### Lock all-apps unlocks (`logout`)
+
+```bash
+fsprotect logout               # all all-apps unlocks of your Linux UID
+fsprotect logout -user alice   # only this vault user's
+```
+
+`logout` (also `-logout`) needs no password. Shell sessions lock when you
+exit them.
+
+### Session hardening
+
+A session started with `login` begins with core dumps off (hard limit 0) and
+without `LD_PRELOAD`/`LD_AUDIT`, and gets `FSPROTECT_USER` set in its
+environment. Processes outside the session can't trace or inspect it, send it
+core-dumping signals, or change its resource limits. The login is refused if
+the `fsprotect` process is being traced from outside a session, or if it
+exited before the session started.
+
+---
+
+## 5. Manage protected folders and files
+
+While the daemon runs, these commands need `sudo` **and** the vault user's
+password, and take effect at once. `-user` defaults to `$FSPROTECT_USER`
+(inside a session) or your Linux login user.
+
+### Add folders or files (`addpath`, `addfile`)
+
+```bash
+sudo fsprotect addpath -path ~/vault2
+sudo fsprotect addpath -path ~/dir1,~/dir2 -file ~/secret.txt
+sudo fsprotect addfile -file ~/keys/id.pem -file ~/keys/ca.pem
+```
+
+`addfile` accepts regular files only. Paths may be repeated or comma-separated.
+
+### Let others in (`-allow`)
+
+By default (`none`) only the owner's session can touch a protected path. With
+`-allow`, everyone outside the session may do the listed things. Ordinary
+Linux permissions still decide which users that is.
+
+| Value | Short | Allows outside the session |
+|---|---|---|
+| `none` (default) | | nothing |
+| `read` | `r` | open for reading, list folders, run programs |
+| `write` | `w` | open for writing, truncate, change times; connect to unix sockets |
+| `create` | `c` | create files, folders, symlinks, device nodes; be a hard-link or rename target |
+| `delete` | `d` | delete files and folders |
+| `rw`, `read-write` | | `read,write` |
+| `all` | | `read,write,create,delete` |
+
+Combine with commas, like `-allow read,create`.
+- **Renames** need `delete` on the source and `create` on the target (plus
+  `delete` there when it replaces a file).
+- **Moving something out of the vault**, or between vaults, needs the
+  owner's session.
+- **Always owner-only:** `chmod`, `chown`, hard-linking a protected file out,
+  and mounts.
+
+Change the access of paths you already protect by adding them again with the
+new value. That replaces the old setting:
+
+```bash
+sudo fsprotect addpath -path ~/vault -allow read
+sudo fsprotect addpath -path ~/vault -allow none
+```
+
+Restrict `-allow` to **specific applications and/or Linux users** (no time
+limit; distinct from `login -all-apps -for`):
+
+```bash
+# All users may run nginx or nano to read /etc/nginx; cat, vim, etc. are blocked
+sudo fsprotect addpath -path /etc/nginx -allow read -allow-apps nginx,nano
+
+# Only Linux user www-data (or numeric UID 33) may read /etc/nginx, any app
+sudo fsprotect addpath -path /etc/nginx -allow read -allow-users www-data
+
+# Combine both: ONLY www-data running the real nginx binary may read /etc/nginx
+sudo fsprotect addpath -path /etc/nginx -allow read -allow-users www-data -allow-apps nginx
+
+# Clear restrictions (allow any process / any user again for -allow)
+sudo fsprotect addpath -path /etc/nginx -allow-apps none -allow-users none
+```
+
+After upgrading a listed service binary (e.g. `apt upgrade nginx`), run
+`sudo fsprotect reload` so the kernel picks up the new executable inode.
+
+Nested restrictions are ANDed: if an outer folder and an inner path both set
+`-allow-apps` or `-allow-users`, a caller must satisfy both. If a restricted
+file is atomically replaced (e.g. `vim`, `sed -i`), the restriction marker
+carries over to the new inode immediately (fail-closed) and fsprotect rescans
+to sync the allowlists.
+
+These options check which program file runs and under which UID. They keep
+ordinary programs and users out, but not root, who can switch to an allowed
+user or make an allowed program read the files.
+
+### Replace paths (`updatepath`)
+
+```bash
+sudo fsprotect updatepath -old ~/old-vault -new ~/new-vault             # keeps its -allow
+sudo fsprotect updatepath -old ~/old-vault -new ~/new-vault -allow read
+sudo fsprotect updatepath -path ~/vault -file ~/secret.txt              # replace the whole list
+```
+
+New paths are protected before old ones are released, so nothing is briefly
+open.
+
+### Remove paths (`rmpath`)
+
+```bash
+sudo fsprotect rmpath -path ~/old-vault
+sudo fsprotect rmpath -file ~/secret.txt
+```
+
+Nothing is deleted from disk. `rmpath` also works for a path that no longer
+exists.
+
+### Things to know
+
+- **Recreated folders:** protection follows the folder, not its name.
+  Deleting and recreating a protected folder needs `sudo fsprotect reload`
+  (or `updatepath`).
+- **Moving a folder** above a protected path, or mounting something over it,
+  doesn't lift protection. The old folder stays protected.
+- **Hard links:** files with other hard links (made before or after) stay
+  protected under every name.
+
+---
+
+## 6. Passwords and recovery keys
+
+`passwd` and `recover` don't need `sudo`.
+
+### Change a password (`passwd`)
+
+```bash
+fsprotect passwd                 # current password, then the new one twice
+fsprotect passwd -rotate-key     # also print a new recovery key; the old one stops working
+```
+
+If someone else (an administrator) created your vault user, they saw your
+first password and recovery key. Run `fsprotect passwd -rotate-key` right
+away.
+
+### Reset a forgotten password (`recover`)
+
+```bash
+fsprotect recover
+```
+
+Enter the recovery key (hyphens and letter case don't matter), then a new
+password. A recovery key works **once**: the reset prints a new key.
+
+If both the password and the recovery key are lost:
+1. Boot into recovery mode.
+2. Run `systemctl disable fsprotect`, then reboot.
+3. Edit or remove the user in `/etc/fsprotect/fsprotect.db` (JSON).
+
+That is also what anyone with physical access could do; see
+[SECURITY.md](SECURITY.md).
+
+---
+
+## 7. Manage vault users
+
+### List users (`users`)
+
+```console
+$ sudo fsprotect users
+0   alice (uid 1000)
+      /home/alice/vault
+      /home/alice/notes/keys.txt   (others may read)
+```
+
+Password and recovery-key hashes are never shown.
+
+### Delete a user (`userdel`)
+
+```bash
+sudo fsprotect userdel -user alice
+```
+
+- **Requirements:** `-user` is required, and so is that user's password, so
+  root alone can't use `userdel` to unlock someone's folders.
+- **What it does:** it lifts protection from all the user's paths and removes
+  the user, its access settings and its hashes. It ends the user's sessions
+  and clears its all-apps unlocks.
+- **What it keeps:** files on disk are not touched. The user's number isn't
+  reused until the daemon restarts.
+
+---
+
+## 8. Rescan, logs and stopping
+
+### Rescan (`reload`)
+
+```bash
+sudo fsprotect reload
+```
+
+Rescans every protected path for new hard links and for filesystems mounted
+inside it, and protects a recreated folder. It only adds protection, and uses
+the users the daemon has in memory (it never re-reads the database file). A
+folder moved into a vault is rescanned automatically, within about 10 seconds.
+
+### Logs
+
+- **Running in a terminal:** the log goes to the terminal, plus the `-log` file
+  if you gave one.
+- **As a service:** run `sudo journalctl -u fsprotect -f`, or read the files
+  under `/var/log/fsprotect/` (all mode `0600`, rotated weekly):
+  - `fsprotect.log` — combined log of all events and daemon messages
+  - `allowed.log` — `[ALLOWED]` attempts (read, write, create, delete, etc.)
+  - `blocked.log` — `[BLOCKED]` denied attempts
+  - `tamper.log` — `[TAMPER]` attempts on fsprotect itself
+  - `actions.log` — `[AUTH]` and `[ADMIN]` actions (logins, user/path/password/stop changes)
+
+| Prefix | Meaning |
+|---|---|
+| `[BLOCKED]` | A protected file or folder operation was refused, e.g. `[BLOCKED] open name="notes.txt" ino=1234 pid=... uid=0 comm="cat" session=none` |
+| `[TAMPER]` | An attempt on fsprotect itself was refused: a signal, ptrace or `/proc`, its kernel objects, an unmount, a raw disk read, a session's core dump or limits |
+| `[ALLOWED]` | A permitted attempt (read, write, create, delete, etc.) on a protected path when `-log-all` is enabled (default) |
+| `[AUTH]` | A login, refusal, logout or all-apps expiry |
+| `[ADMIN]` | A user, path, password or stop change |
+
+Identical lines within the `-log-repeats` window are folded into one summary
+line.
+
+### Stop protection (`stop`)
+
+```bash
+sudo fsprotect stop
+```
+
+Asks for every vault user's password, in the order `sudo fsprotect users`
+lists them. Only when all are right are the hooks detached and protection
+removed. Killing the daemon doesn't unlock anything: the hooks stay pinned in
+the kernel until reboot.
+
+---
+
+## 9. Scripting with `-password-stdin`
+
+Never put passwords on the command line (they show in `ps`). Pipe them in:
+
+```bash
+printf '%s\n' "$PW" | sudo fsprotect useradd -path ~/vault -password-stdin
+printf '%s\n%s\n' "$OLD" "$NEW" | fsprotect passwd -password-stdin           # current, new
+printf '%s\n%s\n' "$KEY" "$NEW" | fsprotect recover -password-stdin          # recovery key, new
+printf '%s\n' "$PW" | fsprotect -login -password-stdin -- cat ~/vault/a.txt  # rest of stdin goes to the command
+printf '%s\n%s\n' "$PW1" "$PW2" | sudo fsprotect stop -password-stdin        # one per user, 'users' order
+```
+
+---
+
+## 10. Flag reference
+
+Defaults: `-db /etc/fsprotect/fsprotect.db`, `-socket /run/fsprotect.sock`.
+
+| Command | Flags |
+|---|---|
+| `check` | `-v` |
+| `useradd` | `-user`, `-path`, `-file`, `-allow`, `-allow-apps`, `-allow-users`, `-password-stdin`, `-db`, `-socket` |
+| `run` | `-db`, `-socket`, `-log`, `-log-all`, `-log-repeats`, `-allow-raw-disk` |
+| `service install` | `-bin`, `-unit`, `-socket`, `-no-start` |
+| `service status`, `service uninstall` | `-unit`, `-socket` |
+| `login` (`-login`, `--login`) | `-user`, `-all-apps`, `-for DURATION`, `-password-stdin`, `-socket`, `-- command [args...]` |
+| `logout` (`-logout`, `--logout`) | `-user`, `-socket` |
+| `addpath` | `-user`, `-path`, `-file`, `-allow`, `-allow-apps`, `-allow-users`, `-password-stdin`, `-db`, `-socket` |
+| `addfile` | `-user`, `-file` (`-path` is an alias), `-allow`, `-allow-apps`, `-allow-users`, `-password-stdin`, `-db`, `-socket` |
+| `rmpath` | `-user`, `-path`, `-file`, `-password-stdin`, `-db`, `-socket` |
+| `updatepath` | `-user`, `-old` with `-new`, or `-path`/`-file`; `-allow`, `-allow-apps`, `-allow-users`, `-password-stdin`, `-db`, `-socket` |
+| `users` | `-db`, `-socket` |
+| `passwd` | `-user`, `-rotate-key`, `-password-stdin`, `-db`, `-socket` |
+| `recover` | `-user`, `-password-stdin`, `-db`, `-socket` |
+| `userdel` | `-user` (required), `-password-stdin`, `-db`, `-socket` |
+| `reload` | `-socket` |
+| `stop` | `-password-stdin`, `-socket` |
+| `help` (`-h`, `--help`) | general help; `fsprotect COMMAND -h` for a command |
+
+`-db` is used only while the daemon isn't running. Then commands edit the
+database file directly:
+- `passwd`, `recover` and `userdel` still check the password.
+- Path edits need only root, since root can edit the file anyway while
+  nothing is protected.
+
+---
+
+## 11. Errors and fixes
+
+| Error or symptom | Fix |
+|---|---|
+| `login refused: user "..." belongs to linux uid 1000 (caller uid is 0)` | Run `login` without `sudo`. |
+| `login -all-apps as root would unlock for every root process` | Run it as your own user, without `sudo`. |
+| An app can't open files in the vault (Dolphin → Kate, VS Code, another terminal) | It runs outside your session. Start it from the session (`fsprotect -login -- APP`), or use `fsprotect -login -all-apps -for 1h`. |
+| `login refused: it is being traced ...` | Run `fsprotect login` without `strace`/`gdb` attached from outside a session. |
+| `-for works only with -all-apps` | Add `-all-apps`, or drop `-for`. |
+| `cannot reach the fsprotect daemon at /run/fsprotect.sock` | Start it: `sudo fsprotect run`, or `sudo systemctl start fsprotect`. |
+| `... is already protected for another vault or for fsprotect itself` | One inode belongs to one vault user. Choose another path. |
+| `... is already protected by user "..."`, `... overlaps with ...` | Another vault user protects that path, a folder around it, or the same file. |
+| `refusing to protect /etc: locking it would break the system` | System folders can't be protected; protect a subfolder. |
+| `unknown access "..."` | Use `none`, `read`, `write`, `create`, `delete`, `rw`, `all`, or a comma list. |
+| `reason=path-too-deep` in the log | A path deeper than 256 folders on a protected filesystem. Move deep trees to another filesystem. |
+| `systemctl disable fsprotect` says `Access denied` | By design. Run `sudo fsprotect stop` first. |
+| The package refuses to upgrade or be removed | Run `sudo fsprotect stop` first. |
+| `systemctl stop fsprotect` is refused | By design. Use `sudo fsprotect stop`. |
+| `fsprotect is installed from a package` from `service install` | Use the package manager. |
+| `protection from an earlier fsprotect daemon is still active` | The earlier daemon was killed and its hooks are still pinned. Folders stay locked until reboot. |
+| Snap apps (Firefox, VS Code, Multipass) fail with `[TAMPER] unmount of mount id=... ("/") refused` | Fixed in the current build: private/slave copies in other mount namespaces are allowed to unmount. Stop the old daemon (`sudo fsprotect stop`), install the updated package, and start it again. |
+| Nothing is blocked | Run `fsprotect check`; every line must say `ok`. See [section 1](#1-check-your-system). |
+
+
+---
+
+<!-- source: FAQ.md -->
+
+# fsprotect FAQ
+
+[← README](README.md) · [User manual](USER_MANUAL.md) · [Security](SECURITY.md)
+
+## What is fsprotect?
+
+fsprotect is a free, open-source command-line tool that locks folders and files
+on Linux with a password. While it runs, the kernel answers every program that
+hasn't logged in with `Operation not permitted`, including programs running as
+root. You unlock with `fsprotect -login` and your vault password.
+
+## How do I password-protect a folder on Linux?
+
+With fsprotect:
+
+```bash
+sudo fsprotect useradd -path ~/vault     # choose a vault password; save the recovery key
+sudo fsprotect service install           # or: sudo fsprotect run
+fsprotect -login                         # unlocked shell; 'exit' locks again
+```
+
+From then on `ls ~/vault` fails for everyone, `sudo ls ~/vault` included, until
+you log in. See the [user manual](USER_MANUAL.md) for every option.
+
+## Can root read my protected files?
+
+Not through the running system. Root gets `Operation not permitted` on
+protected paths like everyone else without a session. Root also can't stop
+the daemon, detach its kernel hooks, edit its database or read the raw disk
+under the folder.
+
+Root can still get in by:
+- loading a kernel module (prevent it with Secure Boot and kernel lockdown);
+- rebooting into another system, or reading the disk on another machine
+  (prevent it with disk encryption);
+- capturing your password as you type it.
+
+While you have an `-all-apps` unlock active, root can also switch to your
+Linux user. See [SECURITY.md](SECURITY.md).
+
+## Can fsprotect protect my files from ransomware or malware?
+
+Yes, while the folder is locked. A program running under your own account, or
+as root, can't read, change, encrypt or delete files in it without a session.
+While you are logged in, anything you start from that session has access, and
+with `-all-apps` every program of your account does. It isn't a backup: keep
+one.
+
+## Is fsprotect encryption?
+
+No. It is access control enforced by the kernel. Files are stored unchanged,
+so there is no encryption overhead and no key whose loss destroys them. But a
+powered-off disk can be read elsewhere. For data at rest, use it together with
+LUKS full-disk encryption, fscrypt or gocryptfs.
+
+## How is fsprotect different from chmod, AppArmor or SELinux?
+
+- **`chmod 700`** keeps other non-root users out, but root and malware under
+  your own account can still read everything.
+- **AppArmor, SELinux and Landlock** confine programs to policies an
+  administrator writes. Root can change or disable those policies.
+- **fsprotect** locks specific folders behind a password that root doesn't
+  know, enforces it in the kernel, and protects itself against root stopping
+  it.
+
+## fsprotect or VeraCrypt, gocryptfs, LUKS: which one do I need?
+
+They solve different problems, and work well together:
+
+| | fsprotect | LUKS, VeraCrypt, gocryptfs, fscrypt |
+|---|---|---|
+| Running computer, folder locked | Closed to everyone, root included | Closed until mounted or unlocked |
+| Running computer, folder in use | Closed to everything outside your session | Usually open to root, and to every program of your account |
+| Computer off, or disk stolen | **Readable** | **Unreadable** |
+| Lost password and key | Files can still be recovered | Files are gone |
+
+## Is my vault password the same as my Linux password?
+
+No, and it shouldn't be. Vault passwords are separate and stored only as
+salted Argon2id hashes in `/etc/fsprotect/fsprotect.db`. So `sudo passwd
+alice`, which resets your Linux password, doesn't open your vault.
+
+## What if I forget my vault password?
+
+Run `fsprotect recover` and enter the one-time recovery key printed when your
+vault user was created. You set a new password and get a new key; the old key
+stops working.
+
+If both are lost:
+1. Boot into recovery mode.
+2. Run `systemctl disable fsprotect`, then reboot.
+3. Edit the user database (JSON).
+
+## Which Linux kernels and distributions does fsprotect support?
+
+Linux **5.17 or newer** on x86_64 or arm64, with kernel type information and
+kernel hook support switched on. It isn't tied to a distribution: packages are
+built as `.deb` (Debian, Ubuntu) and `.rpm` (Fedora, RHEL, openSUSE), and the
+static binary runs elsewhere. It adapts to the running kernel when it starts,
+so there's no rebuild per kernel. It has been tested on Linux 7.0.
+
+Linux 5.8–5.16 has a separate build that is experimental and currently not
+expected to work.
+
+Run `fsprotect check` to see whether your kernel qualifies.
+
+## Why does `fsprotect check` say "kernel hook support active" failed?
+
+Kernel hook support is built into your kernel but not switched on. The check
+prints the exact kernel command-line setting to add. Put it in
+`GRUB_CMDLINE_LINUX` in `/etc/default/grub`, run `sudo update-grub` (or
+`grub2-mkconfig`), and reboot.
+
+## Can I protect a single file, not just folders?
+
+Yes: `sudo fsprotect useradd -file ~/notes/keys.txt`, or `addfile` for an
+existing vault user. Hard links to the file are protected as well.
+
+## How do I use protected files in desktop apps like Dolphin, Kate or VS Code?
+
+A desktop app often runs outside the shell you unlocked: Dolphin opens Kate
+through D-Bus, and VS Code may already be running. Either start the app from
+the session (`fsprotect -login -- kate FILE`), or unlock for all apps of your
+Linux user for a while:
+
+```bash
+fsprotect -login -all-apps -for 1h
+fsprotect logout     # to lock earlier
+```
+
+## Does the all-apps unlock expire?
+
+With `-for`, yes. `-for 30m`, `1h`, `8h` (up to 31 days) lock again by
+themselves. The kernel enforces the deadline even if the daemon were gone,
+and it counts time during suspend. Without `-for`, the unlock lasts until
+`fsprotect logout` or a daemon restart.
+
+## Can other users read my files if I want them to?
+
+Yes, with `-allow`. For example, `sudo fsprotect addpath -path ~/shared
+-allow read` lets everyone outside your session read the folder (normal Linux
+permissions still apply). The values are `read`, `write`, `create`,
+`delete`, `rw`, `all` and `none`. You can also restrict `-allow` to specific
+executables with `-allow-apps nginx,nano` (checked by real binary inode) and/or
+specific Linux users with `-allow-users www-data` (use `none` to clear).
+After upgrading an allowed binary, run `sudo fsprotect reload`. `chmod` and
+`chown` always stay with your session.
+
+## Can I let only one program, like nginx, read a folder?
+
+Yes:
+
+```bash
+sudo fsprotect addpath -path /etc/nginx -allow read -allow-users www-data -allow-apps nginx
+```
+
+Now `cat` and `vim` are refused there. The check is on the program file that
+runs, not on who controls it, so root can still make an allowed program read
+the files for them. List only the programs you need, and don't treat it as
+protection against root.
+
+## Can root disable fsprotect and reboot to get at my files?
+
+Not with `systemctl disable`: while fsprotect runs, disabling, masking or
+deleting its service is refused until `sudo fsprotect stop` gets every vault
+user's password. Root can still boot the machine without it (recovery mode,
+other kernel options, another system). Only encrypting the files stops that.
+
+## Why does `systemctl disable fsprotect` say "Access denied"?
+
+By design: otherwise root could switch protection off by disabling the service
+and rebooting. Stop it with the password first:
+
+```bash
+sudo fsprotect stop
+sudo systemctl disable fsprotect
+```
+
+## How do I uninstall or update fsprotect?
+
+Run `sudo fsprotect stop`, then `sudo apt remove fsprotect` (or `sudo dnf remove
+fsprotect`), or install the newer package. Without the stop, both are refused.
+Your files stay where they are.
+
+## Does protection survive a reboot?
+
+Yes, when installed as a service (`sudo fsprotect service install`, or the
+deb/rpm package). The daemon starts before user logins and protects
+everything again. Without the service, protection is off after a reboot
+until you run `sudo fsprotect run`.
+
+## How do I stop fsprotect?
+
+Run `sudo fsprotect stop` and enter every vault user's password.
+`systemctl stop`, `kill` and Ctrl-C are refused on purpose. Even if the daemon
+is killed some other way, the folders stay locked until reboot.
+
+## What happens if I delete or recreate a protected folder?
+
+Protection is tied to the folder itself (its inode), not its name. A deleted
+folder can't be deleted from outside the session in the first place. If you
+delete and recreate it from your session, run `sudo fsprotect reload` to
+protect the new one. Remove a path you no longer want with `sudo fsprotect
+rmpath`, which also works for paths that no longer exist.
+
+## Does fsprotect slow down my system?
+
+Barely. Each file operation on a filesystem without protected folders costs
+one hash-map lookup in the kernel. On a filesystem with a vault, the check
+walks up the path's folders (usually a handful of levels). Each login costs
+a deliberately expensive password hash: about 50 ms and 64 MiB of memory for a
+moment.
+
+## How do I see who tried to open my files?
+
+Read the log with `sudo journalctl -u fsprotect`, or in `/var/log/fsprotect/`:
+
+- `fsprotect.log`: combined log of all events and daemon messages.
+- `allowed.log`: `[ALLOWED]` permitted attempts on your vaults (off with `-log-all=false`).
+- `blocked.log`: `[BLOCKED]` refused file operations, with the process, UID and file name.
+- `tamper.log`: `[TAMPER]` attempts on fsprotect itself.
+- `actions.log`: `[AUTH]` logins/logouts and `[ADMIN]` changes.
+
+Identical events within a minute are folded into one line. All files are mode
+`0600` and rotated weekly.
+
+## Is fsprotect safe to install on a server?
+
+Test first:
+- **Raw disk tools:** while it runs, the disk under a protected folder can't
+  be read raw. `fsck`, `blkid` and some bootloader updates fail for that
+  disk, so stop protection (`sudo fsprotect stop`) before such upgrades.
+- **System folders:** `/`, `/etc`, `/usr` and the like can't be protected.
+- **NFS:** an NFS server exporting a filesystem with a vault may see opens
+  by file handle refused.
+
+## Does fsprotect have a graphical interface?
+
+No. It is a command-line tool with a background service. Desktop apps can use
+protected files through `-all-apps`.
+
+## What technology is fsprotect built with?
+
+- **Kernel guard:** C, compiled with clang: 23 kernel hooks covering file
+  access, process control, mounts and fsprotect's own protection.
+- **Daemon and CLI:** Go.
+- **Storage:** a JSON user database with Argon2id password hashes.
+- **Packaging:** systemd, deb and rpm.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## What license is fsprotect under?
+
+GPL-2.0-only.
+
+
+---
+
+<!-- source: SECURITY.md -->
+
+# Security model of fsprotect
+
+[← README](README.md) · [Architecture](docs/ARCHITECTURE.md) · [FAQ](FAQ.md)
+
+fsprotect protects folders and files on a **running** Linux system against
+processes that don't hold a session for them: other users, malware under your
+own account, and root. This page lists exactly what that covers and what it
+doesn't.
+
+## Reporting a vulnerability
+
+Please report security problems privately, through the repository's private
+vulnerability reporting (on GitHub: *Security → Report a vulnerability*), not
+in a public issue. Include the kernel version (`uname -r`), the output of
+`fsprotect check -v`, and the steps to reproduce.
+
+## What fsprotect stops
+
+These hold for every process without a session for the path, **root
+included**.
+
+**Protected files and folders**
+- **Access:** opening, reading, writing, truncating, creating, deleting,
+  renaming, hard-linking, `chmod`/`chown`, and listing folders.
+- **Indirect routes:**
+  - hard links, whether made before or after protection, or before a file was
+    moved in;
+  - opens by file handle (`open_by_handle_at`);
+  - opens through an overlayfs mounted on a vault.
+- **Mounting** on or inside a protected folder.
+- **Unix sockets** inside a protected folder: connecting or sending to them.
+- **The raw disk:** reading the block device under a protected filesystem
+  (`dd`, `debugfs`).
+
+**The daemon and its kernel guard**
+- **Disabling the boot service.** While the daemon runs and the service is
+  enabled, nobody can disable, mask, edit, override, replace or delete the
+  service or its program (`systemctl disable` says "Access denied"). It takes
+  `sudo fsprotect stop`, with every vault user's password, first.
+- Signals from other processes (`kill`, `pkill`, `systemctl stop`), ptrace
+  and `/proc` inspection, and resource-limit changes.
+- Getting a handle on its kernel programs or tables, or attaching a kernel
+  program of one's own to the hook that guards them, which could switch that
+  check off.
+- Lookups in its pin folder, and unmounting the host's pin filesystem or any
+  mount above it (or shared copies in another mount namespace that could
+  propagate an unmount back). Private/slave copies in other mount namespaces
+  are allowed because Linux does not propagate their unmounts to the host.
+- Reading or editing the user database while it runs.
+- Stopping protection without every vault user's password. Removing a path or
+  deleting a user without that user's password.
+- Claiming another vault's folder or file (or a hard link to it) for a new
+  user.
+
+**Sessions**
+- Tracing or inspecting a session from outside it, sending it core-dumping
+  signals, or changing its limits. Sessions start with core dumps off and
+  without `LD_PRELOAD`/`LD_AUDIT`.
+- Getting a session without the password. The daemon grants it to the
+  process that asked, only while that process still runs (a reused PID gets
+  nothing), and not if it's traced from outside the session.
+- **Password guessing:** checks run one at a time per caller UID and per
+  user name, at most 2 at once, and each failure waits a second. The hashes
+  are Argon2id (3 passes, 64 MiB, 4 lanes; RFC 9106), so a copied database
+  is expensive to attack with graphics cards.
+- **Passwords in memory:** the daemon reads each request into a buffer of its
+  own and wipes it, and the passwords decoded from it, when the request is
+  done. The CLI likewise wipes password buffers after use. (The hash
+  functions' own transient state can't be wiped.)
+
+**If the daemon dies anyway**, the hooks stay pinned in the kernel and the
+folders stay locked until reboot.
+
+## What it can't stop
+
+Root controls a running Linux system completely. fsprotect closes the direct
+routes; these remain:
+
+| Route | Mitigation |
+|---|---|
+| Loading a kernel module, or writing kernel memory | Secure Boot with kernel lockdown (`lockdown=integrity`): only signed modules |
+| Starting this system without fsprotect: recovery mode, other kernel options, another default boot target, or a root service that runs before it | Firmware and boot loader passwords make it harder; only encryption of the vault prevents it |
+| Booting another system, or reading the disk on another machine | Full-disk encryption (LUKS), or fscrypt/gocryptfs on the vault |
+| Stacking a new block device on the disk (device-mapper, md, loop) and reading or mounting it; NVMe/SCSI passthrough devices; `btrfs send` | Encryption |
+| Capturing your password: keylogging, a fake `fsprotect` in your `PATH`, reading your terminal | Type the password only on a machine you trust |
+| Kernel programs or open files root set up **before** the daemon started | Start fsprotect at boot (the service) |
+| Mounting over a folder **above** a vault, to show a fake one | `findmnt` shows such a mount |
+| Reading kernel memory with tracing tools (`/proc/kcore`, kprobes) | `lockdown=confidentiality`, but that also blocks helpers fsprotect needs |
+| Killing the daemon through kernel paths (OOM, `cgroup.kill`) | Denial of service only: folders stay locked, but logins stop until reboot |
+
+**While an `-all-apps` unlock is active**, every process of that Linux UID
+can use the vault, including malware under your account, and root after
+switching to your UID. Use a short `-for` limit.
+
+**`-allow-apps` and `-allow-users` narrow sharing; they don't stop root.** They
+check every restricted ancestor along the path (so nested restrictions are
+ANDed), matching the running binary's inode and/or UID. Atomic replacement of a
+restricted file carries the restriction marker over to the new inode (fail-closed)
+and triggers a rescan so the allowlists are synced automatically. Root can
+still switch to an allowed UID, and whoever starts an allowed program can
+influence it (its arguments, environment or plugins). Use them to keep ordinary
+programs and users out.
+
+**Your account's startup files:** anything that can write your shell startup
+files (`~/.bashrc`) can run code in your next session.
+
+## Other limits
+
+- **Metadata:** `stat` on a known name works, and so do extended attributes
+  and symlink targets. Names can leak through `inotify`/`fanotify`,
+  `/proc/net/unix` and btrfs ioctls, though folder listings are blocked.
+- **Extended attributes and ACLs** aren't hooked. For a path with
+  `-allow read` or `write`, the file's owner can widen who gets that access
+  with `setfacl`.
+- **btrfs:** inode numbers repeat across subvolumes. An unrelated file in
+  another subvolume may be locked too (it never leaks). Entries of deleted
+  files stay until restart.
+- **Deep paths:** paths deeper than 256 folders on a
+  filesystem holding a vault are refused.
+- **Map size:** 65536 protected inodes, including the hard-linked files inside
+  vaults.
+- **Up to 60 vault users.**
+
+## Recommended setup
+
+1. Enable **Secure Boot**, so the kernel runs in lockdown `integrity` mode.
+2. Use **full-disk encryption**, to protect data at rest.
+3. Install fsprotect as a **service**, so protection starts before any login.
+4. Choose vault passwords **different from Linux passwords**, and store the
+   recovery key offline.
+5. If an administrator created your vault user, run
+   `fsprotect passwd -rotate-key` yourself.
+6. Prefer **session logins**; use `-all-apps` only with `-for`.
+7. When sharing a path with a service via `-allow`, narrow it with
+   `-allow-apps` and `-allow-users` (and run `sudo fsprotect reload` after
+   upgrading a listed binary).
+8. Keep `-allow-raw-disk` off.
+
+
+---
+
+<!-- source: docs/ARCHITECTURE.md -->
+
+# fsprotect architecture
+
+[← README](../README.md) · [User manual](../USER_MANUAL.md) · [Security](../SECURITY.md)
+
+How fsprotect enforces folder and file protection inside the Linux kernel, and
+how the daemon, the client and the kernel guard fit together.
+
+## Components
+
+| Part | Role |
+|---|---|
+| Kernel guard | 23 kernel hooks that decide every protected operation, and the tables they read |
+| Daemon (`fsprotect run`) | Loads and pins the guard, fills its tables, serves the socket, logs events |
+| User database | JSON file `/etc/fsprotect/fsprotect.db`; Argon2id hashes; path ownership rules |
+| Client / CLI | `login`, `logout` and every management command; talks to the daemon over a unix socket |
+| Service | systemd unit, `Type=notify`, starts before user logins |
+
+## The access decision
+
+Every protected folder or file is an **inode key**, `(filesystem device,
+inode number)`, in the guard's table of protected inodes. Each key has a
+64-bit **mask**:
+
+| Bits | Meaning |
+|---|---|
+| 0–59 | vault user ids allowed (normally exactly one: the owner) |
+| 60 | `create`: anyone may create entries |
+| 61 | `delete`: anyone may delete entries |
+| 62 | `read`: anyone may open for reading |
+| 63 | `write`: anyone may open for writing, truncate, change times, connect to sockets |
+
+On a guarded operation, the kernel **walks** from the file involved up through
+its parent folders to the filesystem root, ANDing the masks of every
+protected inode it meets. Then:
+
+```
+if no protected inode on the path        -> allow
+if the caller is the daemon              -> allow
+if mask has the caller's session bit,
+   or a bit unlocked for the caller's UID (all-apps, not expired) -> allow
+if the operation needs only bits that mask grants everyone,
+   and the program and UID pass -allow-apps and -allow-users       -> allow
+otherwise                                -> Operation not permitted, and an event to the log
+```
+
+These cases fail closed:
+- **Too deep:** the walk didn't reach the root within 256 levels.
+- **Disconnected:** a file opened by handle (`open_by_handle_at`) whose
+  folders the kernel doesn't know yet.
+
+Two details keep this fast and correct:
+- **Filesystem filter:** the guard keeps a list of the filesystems that hold
+  at least one protected inode. On every other filesystem (procfs, sysfs,
+  pipes, most tmpfs) an operation is decided after one lookup.
+- **Hard links:** the walk starts at the file's own inode, so a file with
+  several names is checked against its own entry under every name.
+
+## What the guard checks (23 hooks)
+
+| Operation | Allowed outside the session with | Notes |
+|---|---|---|
+| Open a file or folder | `read` / `write`, by open mode | Also refuses raw block devices under protected filesystems, and checks the real file behind an overlayfs open |
+| Create a file, folder, symlink or device node | `create` | |
+| Delete a file or folder | `delete` | |
+| Rename or move | `delete` on the source, `create` on the target (`+delete` if replacing) | Moving out of a vault needs the session. A replaced protected file passes its protection on (atomic saves). A file moved in with other hard links is recorded. A folder moved in triggers a rescan (at most one every 10 seconds, so a stream of moves can't keep the daemon busy). |
+| Hard link | owner-only source, `create` on the target | The new name's inode is recorded; refused if it can't be |
+| Change attributes | `write`; `chmod`/`chown` owner-only | |
+| Mount on or inside a protected folder | owner-only | |
+| Connect or send to a unix socket inside one | `write` | |
+| Free a deleted inode | — | Drops its entry on ext4, XFS and F2FS, where inode numbers are unique |
+| Signals | — | None to the daemon; no core-dumping signals to a session from outside it |
+| Resource limits | — | No changes to the daemon's, or to a session's from outside |
+| Tracing and `/proc` inspection | — | Not of the daemon, nor of a session from outside |
+| Access to the guard's own kernel objects | — | No handles on its programs, tables or links, and no foreign program on the hook that guards them |
+| Lookups in the pin folder | — | Keeps its pinned hooks from being opened |
+| Unmount | — | Not the host's pin filesystem or any mount above it, nor shared copies that could propagate back from another mount namespace. Private/slave copies in other mount namespaces (`snap-confine`, systemd sandboxes, containers) are allowed. |
+| Process start | — | A child inherits its parent's session |
+| Process exit | — | The session ends when the last thread exits |
+
+## Kernel tables
+
+| Table | Key → value | Size |
+|---|---|---|
+| protected inodes | inode key → mask | 65536 |
+| protected filesystems | filesystem device → 1 | 256 |
+| sessions | process id → vault user id | 65536 |
+| daemon | process id → 1 | 64 |
+| all-apps unlocks | Linux UID → mask of vault users unlocked with `-all-apps` | 1024 |
+| unlock deadlines | Linux UID → deadline of that unlock | 1024 |
+| raw devices | block device → 1 | 64 |
+| guarded mounts | mount id → 1 (the pin filesystem and every mount above it) | 32 |
+| guarded mountpoints | inode key of the folder each guarded mount sits on | 32 |
+| guarded objects | the guard's own programs, tables and links | 128 |
+| app-restricted inodes | inode key → 1 | 4096 |
+| app rules | (target inode, executable inode) → 1 | 65536 |
+| user-restricted inodes | inode key → 1 | 4096 |
+| user rules | (target inode, Linux UID) → 1 | 65536 |
+| guarded folders | inode key of each folder the boot service depends on → may not be moved / no new `fsprotect.service` in it | 256 |
+| events | ring buffer of all logged and refused operations | 256 KiB |
+
+## Sessions and unlocks
+
+1. **Login:** `fsprotect -login` sends the password over
+   `/run/fsprotect.sock`. The daemon gets the caller's PID and UID from
+   `SO_PEERCRED`, which the kernel fills in.
+2. **Grant:** the daemon holds a pidfd for the caller, checks the Argon2id
+   hash, and adds the caller's PID to the sessions table. It drops the session
+   again if the caller exited meanwhile, or is traced from outside the session.
+3. **Exec:** the client `execve`s your shell, which keeps the PID, so the
+   session carries over. Children inherit it when they start. Exit removes it
+   before the PID can be reused.
+4. **All-apps:** `-all-apps` sets the user's bit for your UID instead. With
+   `-for`, a deadline on the boot clock (which counts suspend) is stored too,
+   and the kernel enforces it itself. The daemon also clears each expired
+   unlock within a second.
+
+## The daemon
+
+**Start-up order (`fsprotect run`):**
+1. Load and validate the user database.
+2. Claim the socket. If another daemon answers on it, stop here.
+3. Check the kernel. This picks the full or the bounded-loop build, and adapts
+   to the running kernel's layout.
+4. Prepare the pin folder. If it exists but can't be read, an earlier daemon's
+   hooks are still active, and it refuses to start.
+5. Load the guard, passing the host mount namespace inode (`/proc/self/ns/mnt`) so private/slave copies in other mount namespaces can unmount safely.
+6. Record the guarded mounts and mountpoints.
+7. Resolve every protected path to inode keys, with the hard-linked files and
+   nested mounts inside folders. Fill the protected inodes, protected
+   filesystems and raw devices tables. fsprotect's own database folder, pins
+   and socket are locked as well.
+8. Record the guard's own objects, attach the 23 hooks, and pin them.
+9. Exempt itself from the OOM killer, then serve the socket, read events, and
+   notify systemd (`READY=1`).
+
+**Changes** (`useradd`, `addpath`, `rmpath`, `userdel`, ...) are planned on a
+copy of the database:
+- New table entries go in before any are removed, so nothing is briefly
+  open. The database is saved last, and a failure at any step restores the
+  previous rules.
+- Protection only shrinks when the owner removes a path, changes its access or
+  deletes the account (all with the password), or when the kernel frees a
+  deleted inode.
+- A path whose inode another vault already protects is refused.
+- Moving a parent folder or mounting over a path never releases the inode it
+  protected.
+
+**Self-protection:**
+- **Signals:** the daemon ignores the signals that still reach it; `SIGHUP`
+  rescans.
+- **Pinned hooks:** if the daemon is killed anyway (OOM, `cgroup.kill`), the
+  hooks stay pinned and folders stay locked until reboot.
+- **Stopping:** only `fsprotect stop` with every user's password detaches them.
+
+## Kernel compatibility
+
+- **No per-kernel build:** one binary runs on Linux 5.17 and newer (tested on 7.0). At start
+  it reads the running kernel's own type information and adapts to its
+  internal layout.
+- **Two builds inside:** kernels 5.17 and newer get the full-depth walk (256
+  levels). The bounded walk (48 levels) for 5.8–5.16 is experimental: the
+  kernel refused it as too large when last tested.
+- **Checks:** `fsprotect check` reports every requirement, and `run` and
+  `service install` refuse a kernel that fails one.
+
+## Socket protocol
+
+`/run/fsprotect.sock` (mode 0666) carries one JSON request and one JSON reply
+per connection. Requests are limited to 64 KiB and 10 seconds. Non-root
+callers may hold 4 connections each, 64 in total.
+
+| Op | Allowed for |
+|---|---|
+| `login`, `logout`, `passwd`, `recover` | anyone (with the password or recovery key, where needed) |
+| `users`, `useradd`, `reload` | root |
+| `addpath`, `rmpath`, `updatepath`, `userdel` | root, with that user's password |
+| `stop` | root, with every user's password |
+
+**Password checks:**
+- They run one at a time per caller UID and per user name, and at most 2 at
+  once overall.
+- Each failure waits one second.
+- An unknown name costs as much time as a real one.
+
+## User database
+
+`/etc/fsprotect/fsprotect.db` is a plain JSON file, mode 0600, written
+atomically. While the daemon runs, its folder is locked to the daemon, root
+included.
+
+Each user stores:
+- `id` and `name`, and optionally the bound Linux `uid`;
+- the Argon2id `salt`/`hash` of the password (3 passes, 64 MiB, 4 lanes,
+  16-byte salt);
+- the same for the recovery key;
+- `paths`, and `access` (`-allow` per path).
+
+Passwords and recovery keys are never stored. The file isn't encrypted: the
+daemon must read it at boot, before anyone logs in.
+
+## Building
+
+```bash
+CGO_ENABLED=0 go build -mod=vendor -trimpath -ldflags="-s -w" -o fsprotect .   # the generated objects are checked in
+GOFLAGS=-mod=mod go generate                         # after editing the kernel guard's C source (needs clang)
+go test -mod=vendor -race ./...
+```
+
+
+---
+
+<!-- source: CHANGELOG.md -->
+
+# Changelog
+
+All notable changes to fsprotect. Versions follow the package versions in
+`packaging/`.
+
+## Unreleased
+
+### Added
+- **The boot service can't be disabled without the password.** While the
+  daemon runs and the service is enabled, disabling, masking, editing,
+  overriding, replacing or deleting it is refused, for root too, until
+  `fsprotect stop`. Before, `systemctl disable` and a reboot removed all
+  protection.
+- The daemon warns at start when the service isn't enabled.
+- Packages refuse to upgrade or be removed while protection is active.
+- Per-path `-allow-apps` (executable allowlist checked by real binary inode,
+  e.g. `-allow read -allow-apps nginx,nano`) and `-allow-users` (Linux
+  username/UID allowlist, e.g. `-allow-users www-data`) on `useradd`,
+  `addpath`, `addfile`, and `updatepath` (no time limit; distinct from
+  `login -all-apps -for`). Use `none` to clear restrictions.
+- Per-category audit logs under `/var/log/fsprotect/` (`mode 0600`):
+  `fsprotect.log` (combined), `allowed.log`, `blocked.log`, `tamper.log`, and
+  `actions.log` (`[AUTH]` and `[ADMIN]`). All are rotated weekly by
+  `/etc/logrotate.d/fsprotect`.
+
+### Changed
+- **Documented kernel requirement is now Linux 5.17.** The separate build for
+  5.8–5.16 was refused by the kernel as too large when tested, so those
+  versions are no longer listed as supported.
+- **Password hashes are Argon2id** (3 passes, 64 MiB, 4 lanes; RFC 9106)
+  instead of PBKDF2-SHA256. A copied database is far more expensive to attack
+  with graphics cards, and a check takes about 50 ms instead of 160 ms.
+- **Breaking:** PBKDF2 hashes are no longer read. A database from an earlier
+  version is refused at start, with a message: stop the daemon
+  (`sudo fsprotect stop`), move `/etc/fsprotect/fsprotect.db` away, update,
+  and create the users and paths again with `useradd`.
+- At most 2 password checks run at once (each needs 64 MiB for a moment). The
+  memory is returned to the system right after.
+- Build commands strip the binary (`-trimpath -ldflags="-s -w"`).
+
+### Security
+- **Passwords are wiped from memory.** The daemon reads each request into a
+  buffer it owns, decodes passwords into byte buffers (never Go strings), and
+  zeroes both when the request is done. The CLI reads passwords the same way.
+- `logout` no longer reveals which vault users exist or their Linux UID.
+- Move-triggered rescans are at most one per 10 seconds.
+- **Log flooding:** any local user could fill the disk through `logout`, which
+  needs no password and logged every call with the name as sent (up to 64 KB).
+  A `logout` with nothing to lock is no longer logged, and impossible user
+  names are refused before they reach the log.
+- A crash while handling one request no longer ends the daemon, which would
+  have blocked all logins until a reboot.
+- The limit of 2 hashes at once, and returning their memory, now also cover
+  `useradd`, `passwd` and `recover`.
+- The first login after start no longer shows, by its duration, that a user
+  name doesn't exist.
+
+### Fixed
+- Less noise in the log: systemd's journal service looking up the daemon is no
+  longer reported as tampering (one note per start), and use of fsprotect's
+  own program and socket no longer appears as `[ALLOWED]`. The access is
+  still refused or allowed as before.
+- `systemctl stop` and `restart` are refused with a clear message. Before,
+  systemd showed the service as dead while it was still running and
+  protecting, and couldn't start it again.
+- `fsprotect stop` returned before the hooks were detached, so a `systemctl
+  disable` or an update right after it could fail.
+- **RPM:** the install and removal scripts ran at the wrong time (the
+  after-install script ran before the files were there).
+- **Over the connection limit**, commands show the daemon's message instead of
+  `broken pipe`.
+- **Snap apps and systemd sandboxes on Ubuntu 26.04 (Firefox, VS Code,
+  Multipass, `rtkit-daemon`, `systemd-localed`, `power-profiles-daemon`):**
+  `guard_umount` previously blocked unmounts of private/slave copies of `/` and
+  `/sys` inside other mount namespaces. It now blocks only the host's own
+  mounts (`guarded_mounts`) and shared copies (`MNT_SHARED`) that could
+  propagate back to the host, allowing private/slave namespace unmounts.
+- **Nested and renamed `-allow-apps`/`-allow-users` rules:** every restricted
+  ancestor along the path is now checked (AND semantics); cross-directory
+  renames involving restricted paths require an authorized session even when
+  masks match; atomic replacement of a restricted file marks the new inode
+  restricted (fail-closed) and triggers a rescan; `guard_rename` emits at most
+  one `[ALLOWED]` line per permitted rename.
+- **Map capacity and hygiene:** raised `app_rules` and `user_rules` to `65536`
+  entries; added a mutex and throttled stderr warnings to `auditLogWriter`;
+  validated `Apps` (absolute paths) and `AllowUsers` (no invalid UID) in
+  `loadDB`; handled quoted `ExecStart=` paths in `boot.go`; wiped CLI password
+  buffers across `cmdLogin`, `readNewPassword`, `cmdUseradd`, `cmdUserdel`,
+  `runPathEdit`, and `cmdStop`; cleaned up newly created unit files on
+  `systemctl` failure in `service install`; warned once if `CLOCK_BOOTTIME`
+  fails; and called `debug.FreeOSMemory()` only when no other Argon2id hash is
+  active.
+
+### Dependencies
+- Added `golang.org/x/crypto` v0.60.0 (Argon2id); `golang.org/x/sys`
+  v0.43.0 → v0.50.0.
+
+## 1.0.1 (2026-12-22)
+
+### Added
+- `fsprotect -login -all-apps -for DURATION` locks an all-apps unlock again by
+  itself (up to 31 days). The kernel enforces the deadline (`unlock_expiry`
+  map, boot clock), and the daemon also clears expired unlocks.
+- `/etc/logrotate.d/fsprotect` in the packages: weekly, 8 weeks kept.
+
+### Changed
+- **Packages install to the standard locations:** `/usr/bin/fsprotect` and
+  `/usr/lib/systemd/system/fsprotect.service` (was `/usr/local/bin` and
+  `/etc/systemd/system`). The unit is no longer a config file, so upgrades
+  update it.
+- **Upgrading from 1.0.0:** the old unit is removed, or kept as
+  `.dpkg-bak`/`.rpmsave` if you edited it.
+- **`service install`** refuses on a system where the package is installed.
+
+### Fixed
+- `sudo fsprotect -login -all-apps` is refused for a vault user not bound to
+  uid 0. It would have unlocked for every root process.
+- **Shutdown race:** after `stop`, the daemon could close its kernel maps
+  while a request or change was still in flight.
+- **Package upgrades** failed while the daemon was running, because the
+  install script's `chmod` of the locked `/etc/fsprotect` failed.
+- **Package build:** forces `umask 022`; `dist/` and the packages were
+  world-writable.
+
+## 1.0.0 (2026-12-22)
+
+First release.
+- **Protection:** kernel-enforced for folders and files, root included; 23
+  kernel hooks.
+- **Self-protection:** against signals, ptrace, access to its kernel objects,
+  unmounting the pins (also from other mount namespaces), raw disk reads,
+  and kernel programs attached to its own guard hook.
+- **Vault users:** separate passwords, one-time recovery keys, Linux UID
+  binding, `-allow` sharing (`read`, `write`, `create`, `delete`).
+- **Unlocking:** per-process sessions, and opt-in all-apps unlocks
+  (`logout` to lock).
+- **Hardened sessions:** core dumps off, `LD_PRELOAD`/`LD_AUDIT` dropped, no
+  tracing, core-dumping signals or limit changes from outside, and no logins
+  for traced or already-exited processes.
+- **Kernel support:** one binary for Linux 5.8–7.x that adapts to the running
+  kernel, with a bounded-loop build for 5.8–5.16. `fsprotect check`
+  reports compatibility.
+- **Operations:** systemd service, deb and rpm packages, audit log with
+  repeat folding.

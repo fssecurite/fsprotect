@@ -1,0 +1,38 @@
+# fsprotect as a system service.
+#
+#   sudo fsprotect service install
+#   # or manually:
+#   sudo install fsprotect /usr/local/bin/
+#   sudo cp fsprotect.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now fsprotect
+#
+# Stop protection with "sudo fsprotect stop" (it needs every user's password).
+# "systemctl stop" cannot stop the daemon; that is the point.
+
+[Unit]
+Description=fsprotect kernel file and folder guard
+After=local-fs.target sys-fs-bpf.mount
+Before=systemd-user-sessions.service display-manager.service getty.target
+# "systemctl stop" can't stop the daemon. Without this, systemd would try, then
+# show the service as dead while it still runs, and fail to start it again.
+# "fsprotect stop" works; so does stopping at shutdown.
+RefuseManualStop=yes
+
+[Service]
+Type=notify
+# The leading "@" sets argv[0] to "@fsprotect". At shutdown, systemd's final
+# kill sweep leaves root processes whose argv[0] starts with "@" alone, so it
+# doesn't wait on a daemon that refuses signals.
+ExecStart=@/usr/local/bin/fsprotect @fsprotect run -log /var/log/fsprotect/fsprotect.log -log-all
+# The daemon refuses kill signals. Don't wait for it or escalate to SIGKILL.
+SendSIGKILL=no
+TimeoutStopSec=2s
+# Start-up scans every protected folder before signalling READY; big folders
+# take time, and a start timeout would leave a half-started daemon behind.
+TimeoutStartSec=15min
+Restart=no
+OOMScoreAdjust=-1000
+
+[Install]
+WantedBy=multi-user.target

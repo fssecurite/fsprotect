@@ -1,0 +1,10 @@
+# The daemon keeps the log open for appending, so rotate by copy-and-truncate.
+/var/log/fsprotect/*.log {
+	weekly
+	rotate 8
+	compress
+	delaycompress
+	missingok
+	notifempty
+	copytruncate
+}

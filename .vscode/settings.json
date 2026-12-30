@@ -1,0 +1,13 @@
+{
+  // secretvault is locked by protector. VS Code is not in a protector session,
+  // so its file watcher can never read the folder; it retries about twice a
+  // second, and each try shows up in protector's log as [BLOCKED].
+  // Add any other protected folders inside this workspace here too.
+  "files.watcherExclude": {
+    "**/secretvault": true,
+    "**/secretvault/**": true
+  },
+  "search.exclude": {
+    "**/secretvault": true
+  }
+}
