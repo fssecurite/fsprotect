@@ -6,9 +6,11 @@
 # Local test data and logs
 /secretvault/
 /runlogs.txt
+/protector.dpf.c
+/protectorlegacy_bpfeb.o
+/protectorlagacy_bpfel.o
 
 # Keep in git: protector.bpf.c (kernel-side source), the generated
 # protector*_bpfe[lb].{go,o} (embedded in the binary), and vendor/ (the
 # build uses -mod=vendor).
-*.c
-*.o
+
