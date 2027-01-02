@@ -6,7 +6,7 @@
 # Local test data and logs
 /secretvault/
 /runlogs.txt
-/protector.dpf.c
+/protector.bpf.c
 /protectorlegacy_bpfeb.o
 /protectorlagacy_bpfel.o
 
